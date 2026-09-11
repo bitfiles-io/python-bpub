@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
 BPUB indexer: scan the Bitcoin blockchain for BPUB reveal transactions
-(v3.5 legacy and v4 stealth) and build a simple on-disk "gallery":
+(v3.5 legacy, v4 stealth, and v5 stealth + ownership) and build a simple
+on-disk "gallery":
 
     GALLERY_DIR/
       manifest.json
+      ownership.json
       media/
         <txid>_<safe_filename>
 
@@ -13,11 +15,15 @@ BPUB indexer: scan the Bitcoin blockchain for BPUB reveal transactions
 - Runs forever, polling for new blocks.
 - Auto-detects BPUB-style 1-of-N multisig P2WSH spends and reconstructs
   the embedded BPUB stream via bpub.decode_*().
+- Auto-detects BPUB v5 ownership (P2WSH-wrapped P2PKH-style) spends and
+  tracks the current owner for each BPUB_ID in ownership.json.
 
 This works with:
 
 - BPUB v3.5 streams (with "BPUB" magic + TLV header).
 - BPUB v4 stealth streams (headerless, raw DEFLATE + XOR).
+- BPUB v5 stealth streams (headerless, raw DEFLATE + XOR, with an
+  optional bpub_id and mandatory ownership tracking).
 """
 
 import os
@@ -27,6 +33,7 @@ import json
 import re
 import hashlib
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 from typing import Optional, Tuple, List
 
 from dotenv import load_dotenv
@@ -43,13 +50,20 @@ def load_config():
     """Load config from .env and environment variables."""
     load_dotenv()
 
+    # Full RPC URL takes precedence (e.g. a hosted/public RPC endpoint that
+    # doesn't use the classic http://user:pass@host:port bitcoind shape).
+    rpc_url = os.getenv("BITCOIN_RPC_URL")
+
     rpc_user = os.getenv("BITCOIN_RPC_USER")
     rpc_pass = os.getenv("BITCOIN_RPC_PASSWORD")
     rpc_host = os.getenv("BITCOIN_RPC_HOST", "127.0.0.1")
     rpc_port = os.getenv("BITCOIN_RPC_PORT", "8332")
 
-    if not rpc_user or not rpc_pass:
-        sys.exit("BITCOIN_RPC_USER and BITCOIN_RPC_PASSWORD must be set in .env")
+    if not rpc_url and (not rpc_user or not rpc_pass):
+        sys.exit(
+            "BITCOIN_RPC_USER and BITCOIN_RPC_PASSWORD must be set in .env "
+            "(or set BITCOIN_RPC_URL to a full RPC endpoint URL)"
+        )
 
     gallery_dir = os.getenv("GALLERY_DIR")
     if not gallery_dir:
@@ -64,6 +78,7 @@ def load_config():
     poll_interval = int(os.getenv("POLL_INTERVAL", "30"))
 
     return {
+        "rpc_url": rpc_url,
         "rpc_user": rpc_user,
         "rpc_pass": rpc_pass,
         "rpc_host": rpc_host,
@@ -75,11 +90,48 @@ def load_config():
 
 
 def make_rpc(config):
+    if config.get("rpc_url"):
+        url = config["rpc_url"]
+        parsed = urlparse(url)
+        if parsed.port is None:
+            # bitcoinrpc.authproxy.AuthServiceProxy defaults to port 80
+            # regardless of scheme when the URL has no explicit port, which
+            # makes it open a TLS connection to a plaintext port for
+            # https:// URLs (e.g. https://host with no :443). Make the
+            # port explicit so it matches the scheme.
+            default_port = 443 if parsed.scheme == "https" else 80
+            netloc = parsed.hostname or ""
+            if parsed.username:
+                userinfo = parsed.username
+                if parsed.password:
+                    userinfo += f":{parsed.password}"
+                netloc = f"{userinfo}@{netloc}"
+            netloc += f":{default_port}"
+            url = urlunparse(parsed._replace(netloc=netloc))
+        return AuthServiceProxy(url)
     uri = (
         f"http://{config['rpc_user']}:{config['rpc_pass']}@"
         f"{config['rpc_host']}:{config['rpc_port']}"
     )
     return AuthServiceProxy(uri)
+
+
+def rpc_call(rpc, config, method, *args, retries=10, base_delay=1, max_delay=15):
+    """Call an RPC method, reconnecting and retrying with exponential
+    backoff on transient errors (e.g. a load-balanced public endpoint
+    routing to a flaky backend). Returns (result, rpc), where rpc may be
+    a freshly reconnected proxy.
+    """
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return getattr(rpc, method)(*args), rpc
+        except Exception as e:
+            last_exc = e
+            rpc = make_rpc(config)
+            if attempt < retries - 1:
+                time.sleep(min(base_delay * (2 ** attempt), max_delay))
+    raise last_exc
 
 
 def load_manifest(gallery_dir: Path):
@@ -383,7 +435,7 @@ def main():
 
     while True:
         try:
-            best_height = rpc.getblockcount()
+            best_height, rpc = rpc_call(rpc, config, "getblockcount")
         except Exception as e:
             sys.stderr.write(f"[ERROR] RPC getblockcount failed: {e}\n")
             time.sleep(poll_interval)
@@ -391,8 +443,8 @@ def main():
 
         while current_height <= best_height:
             try:
-                blockhash = rpc.getblockhash(current_height)
-                block = rpc.getblock(blockhash, 2)
+                blockhash, rpc = rpc_call(rpc, config, "getblockhash", current_height)
+                block, rpc = rpc_call(rpc, config, "getblock", blockhash, 2)
             except Exception as e:
                 sys.stderr.write(
                     f"[ERROR] Failed to fetch block {current_height}: {e}\n"
