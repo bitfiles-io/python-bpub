@@ -28,7 +28,6 @@ import bpub
 select_chain_params(BitcoinMainnetParams)
 
 SEED_FILE = "seed.txt"
-DUST_SATS = 546
 
 
 def _normalize_mnemonic(m: str) -> str:
@@ -413,6 +412,66 @@ def _parse_vout_range(r: str) -> Tuple[int, int]:
     return start, end
 
 
+def bpub_utxos_from_tx(tx, txid: str, start: int, end: int) -> list:
+    """
+    TXID:VOUT:VALUE strings for vouts start..end of a funding transaction,
+    using each output's real value.
+
+    BPUB data outputs are sized per reveal feerate (and floored at 547 sats,
+    see bpub.bpub_output_values), so the values must never be assumed to be
+    546: a wrong value makes the BIP143 signature for that input invalid.
+    """
+    if start < 0 or end < start:
+        raise ValueError("Invalid vout range")
+    if end >= len(tx.vout):
+        raise ValueError(
+            f"vout {end} out of range; transaction has {len(tx.vout)} outputs"
+        )
+    return [f"{txid}:{vout}:{tx.vout[vout].nValue}" for vout in range(start, end + 1)]
+
+
+def bpub_utxos_from_mempool(txid: str, start: int, end: int) -> Optional[list]:
+    """
+    Same as bpub_utxos_from_tx, but reads the output values from
+    mempool.space. Returns None if any value cannot be determined.
+    """
+    tx = fetch_tx_from_mempool(txid)
+    if tx is None:
+        return None
+
+    vouts = tx.get("vout", [])
+    if not isinstance(vouts, list):
+        print("Unexpected mempool.space format for vout.")
+        return None
+    if start < 0 or end < start or end >= len(vouts):
+        print(
+            f"Vout range {start}..{end} out of range; "
+            f"transaction has {len(vouts)} outputs."
+        )
+        return None
+
+    utxos = []
+    for vout in range(start, end + 1):
+        out = vouts[vout]
+        value = out.get("value") if isinstance(out, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            print(f"Unexpected mempool.space value for vout {vout}.")
+            return None
+        utxos.append(f"{txid}:{vout}:{value}")
+    return utxos
+
+
+def prompt_bpub_utxos_manual() -> list:
+    print("Enter each BPUB UTXO as TXID:VOUT:VALUE, blank line to finish.")
+    utxos = []
+    while True:
+        line = input("> ").strip()
+        if not line:
+            break
+        utxos.append(line)
+    return utxos
+
+
 def flow_new_inscription():
     print("\n=== New inscription pipeline (funding + reveal + sign) ===")
 
@@ -500,6 +559,7 @@ def flow_new_inscription():
         change=change_addr,
         prev_address=prev_addr,
         prev_spk=None,
+        legacy_scripts=False,
     )
 
     print("\nBuilding funding PSBT via bpub...\n")
@@ -585,11 +645,36 @@ def flow_new_inscription():
         f"(total {num_data_outputs}), last two are owner+change."
     )
 
-    bpub_utxos = [
-        f"{funding_txid}:{vout}:{DUST_SATS}" for vout in range(start_vout, end_vout + 1)
-    ]
-
-    print("\nBPUB data UTXOs (assuming 546 sats each):")
+    # The output values must be the real funded ones (sized for the
+    # reveal fee and floored at 547 sats), never an assumed 546 sats.
+    if (
+        fund_unsigned_tx is not None
+        and auto_funding_txid is not None
+        and funding_txid == auto_funding_txid
+    ):
+        bpub_utxos = bpub_utxos_from_tx(
+            fund_unsigned_tx, funding_txid, start_vout, end_vout
+        )
+        print("\nBPUB data UTXOs (values from the funding PSBT):")
+    else:
+        print(
+            "\nFunding txid differs from the PSBT built above (or the PSBT "
+            "could not be parsed);\nlooking up BPUB output values via "
+            "mempool.space API ..."
+        )
+        bpub_utxos = bpub_utxos_from_mempool(funding_txid, start_vout, end_vout)
+        if bpub_utxos:
+            print("\nBPUB data UTXOs (values from mempool.space):")
+        else:
+            print(
+                "  Could not determine BPUB output values automatically; "
+                "enter them manually."
+            )
+            bpub_utxos = prompt_bpub_utxos_manual()
+            if not bpub_utxos:
+                print("No BPUB UTXOs provided, aborting reveal stage.")
+                return
+            print("\nBPUB data UTXOs (entered manually):")
     for u in bpub_utxos:
         print("  ", u)
 
@@ -619,6 +704,7 @@ def flow_new_inscription():
         bpub_utxo=bpub_utxos,
         change=reveal_change_addr,
         feerate=reveal_feerate,
+        legacy_scripts=False,
     )
 
     reveal_out_file = prompt_nonempty(
@@ -793,8 +879,6 @@ def flow_reveal():
 
     if prompt_yes_no("Auto-generate from a vout range?", default=True):
         txid = prompt_nonempty("Funding TXID for BPUB outputs")
-        value_each = DUST_SATS
-        print(f"Assuming each BPUB data output is {DUST_SATS} sats.")
         while True:
             try:
                 rng = prompt_nonempty("Vout range (e.g. 0:19 or 0-19)")
@@ -803,19 +887,22 @@ def flow_reveal():
             except Exception as e:
                 print(f"Invalid range: {e}")
 
-        for vout in range(start, end + 1):
-            bpub_utxos.append(f"{txid}:{vout}:{value_each}")
-
-        print(f"\nGenerated {len(bpub_utxos)} BPUB UTXOs:")
-        for u in bpub_utxos:
-            print("  ", u)
+        # Output values are sized per reveal feerate (floored at 547 sats),
+        # so they have to be read from the funding transaction itself.
+        print("\nLooking up BPUB output values via mempool.space API ...")
+        bpub_utxos = bpub_utxos_from_mempool(txid, start, end)
+        if bpub_utxos:
+            print(f"\nGenerated {len(bpub_utxos)} BPUB UTXOs:")
+            for u in bpub_utxos:
+                print("  ", u)
+        else:
+            print(
+                "  Could not determine BPUB output values automatically "
+                "(is the funding tx broadcast?);\n  enter them manually."
+            )
+            bpub_utxos = prompt_bpub_utxos_manual()
     else:
-        print("Enter each BPUB UTXO as TXID:VOUT:VALUE, blank line to finish.")
-        while True:
-            line = input("> ").strip()
-            if not line:
-                break
-            bpub_utxos.append(line)
+        bpub_utxos = prompt_bpub_utxos_manual()
 
     if not bpub_utxos:
         print("No BPUB UTXOs provided, aborting.")
@@ -835,6 +922,14 @@ def flow_reveal():
         print(f"    - {u}")
     print(f"  Change addr : {change_addr}")
     print(f"  Feerate     : {feerate} sats/vbyte")
+    print(
+        "\nNOTE: this wizard always builds reveal scripts with the current "
+        "(padv3: 1-of-11 + OP_1 OP_EQUAL) layout.\n"
+        "If these UTXOs were funded BEFORE padv3 existed (legacy 1-of-15 "
+        "scripts), the reveal\nwill not match them. In that case abort and "
+        "use the CLI instead:\n"
+        "  python3 bpub.py revealpsbt ... --legacy-scripts"
+    )
     if not prompt_yes_no("\nProceed to build reveal PSBT?", default=True):
         print("Aborted.")
         return
@@ -850,6 +945,7 @@ def flow_reveal():
         bpub_utxo=bpub_utxos,
         change=change_addr,
         feerate=feerate,
+        legacy_scripts=False,
     )
 
     out_file = prompt_nonempty(

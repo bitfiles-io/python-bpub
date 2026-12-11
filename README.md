@@ -31,36 +31,40 @@ $ python3 bpub.py fundpsbt monkey.jpg \
 <sign the funding PSBT and broadcast the funding tx>
 
 # create the reveal PSBT
+# NOTE: each --bpub-utxo VALUE must be that output's real value in the
+# funding tx. Data outputs are sized for the reveal fee (floored at 547
+# sats, larger for smaller files or higher feerates), so they are NOT
+# 546; a wrong value yields an invalid signature.
 $ python3 bpub.py revealpsbt monkey.jpg \
   --mime image/jpeg \
   --filename monkey.jpg \
   --control-pubkey CONTROL_PUBKEY \
-  --bpub-utxo <funding_txid>:0:546 \
-  --bpub-utxo <funding_txid>:1:546 \
-  --bpub-utxo <funding_txid>:2:546 \
-  --bpub-utxo <funding_txid>:3:546 \
-  --bpub-utxo <funding_txid>:4:546 \
-  --bpub-utxo <funding_txid>:5:546 \
-  --bpub-utxo <funding_txid>:6:546 \
-  --bpub-utxo <funding_txid>:7:546 \
-  --bpub-utxo <funding_txid>:8:546 \
-  --bpub-utxo <funding_txid>:9:546 \
-  --bpub-utxo <funding_txid>:10:546 \
-  --bpub-utxo <funding_txid>:11:546 \
-  --bpub-utxo <funding_txid>:12:546 \
-  --bpub-utxo <funding_txid>:13:546 \
-  --bpub-utxo <funding_txid>:14:546 \
-  --bpub-utxo <funding_txid>:15:546 \
-  --bpub-utxo <funding_txid>:16:546 \
-  --bpub-utxo <funding_txid>:17:546 \
-  --bpub-utxo <funding_txid>:18:546 \
-  --bpub-utxo <funding_txid>:19:546 \
-  --bpub-utxo <funding_txid>:20:546 \
-  --bpub-utxo <funding_txid>:21:546 \
-  --bpub-utxo <funding_txid>:22:546 \
-  --bpub-utxo <funding_txid>:23:546 \
-  --bpub-utxo <funding_txid>:24:546 \
-  --bpub-utxo <funding_txid>:25:546 \
+  --bpub-utxo <funding_txid>:0:547 \
+  --bpub-utxo <funding_txid>:1:547 \
+  --bpub-utxo <funding_txid>:2:547 \
+  --bpub-utxo <funding_txid>:3:547 \
+  --bpub-utxo <funding_txid>:4:547 \
+  --bpub-utxo <funding_txid>:5:547 \
+  --bpub-utxo <funding_txid>:6:547 \
+  --bpub-utxo <funding_txid>:7:547 \
+  --bpub-utxo <funding_txid>:8:547 \
+  --bpub-utxo <funding_txid>:9:547 \
+  --bpub-utxo <funding_txid>:10:547 \
+  --bpub-utxo <funding_txid>:11:547 \
+  --bpub-utxo <funding_txid>:12:547 \
+  --bpub-utxo <funding_txid>:13:547 \
+  --bpub-utxo <funding_txid>:14:547 \
+  --bpub-utxo <funding_txid>:15:547 \
+  --bpub-utxo <funding_txid>:16:547 \
+  --bpub-utxo <funding_txid>:17:547 \
+  --bpub-utxo <funding_txid>:18:547 \
+  --bpub-utxo <funding_txid>:19:547 \
+  --bpub-utxo <funding_txid>:20:547 \
+  --bpub-utxo <funding_txid>:21:547 \
+  --bpub-utxo <funding_txid>:22:547 \
+  --bpub-utxo <funding_txid>:23:547 \
+  --bpub-utxo <funding_txid>:24:547 \
+  --bpub-utxo <funding_txid>:25:547 \
   --change bc1q... --feerate 1 > reveal.psbt
 
 # sign the reveal PSBT
@@ -87,6 +91,24 @@ $ python3 bpub.py signreveal \
 
 <broadcast transfer tx>
 
-# run indexer (scans for embedded data on-chain)
+# run indexer (scans for embedded data on-chain into SQLite `gallery/bpub.db`)
 $ python3 indexer.py
+
+# run gallery web server + padv3 embed API (defaults to 0.0.0.0:8888)
+$ uvicorn server:app --host 0.0.0.0 --port 8888
 ```
+
+## Gallery Website, SQLite Indexer & Custodial LND Inscriptions
+
+Copy `.env.sample` to `.env`, configure your Bitcoin/BLAKE2b Knots RPC credentials, and launch the full stack with Docker Compose:
+
+```bash
+cp .env.sample .env
+docker compose up -d --build
+```
+
+Services started by `docker-compose.yml`:
+- `web`: FastAPI gallery UI, `/media/*`, `padv3` PSBT studio, broadcaster (`mempool.kilombino.com`), and Lightning order API on `0.0.0.0:8888`. Point `cloudflared` at port `8888` with `BPUB_TRUST_PROXY=1` (reads `CF-Connecting-IP`).
+- `indexer`: Scans blocks from either `INDEXER_SOURCE=esplora` (default when RPC is unset — 1 `/api/block/{hash}/raw` request per block from `EXPLORER_BASE_URL`, supporting both 80-byte Bitcoin and 164-byte BLAKE2b headers) or local `bitcoind` RPC, stores reveals & verified v5 ownership into WAL-mode SQLite (`bpub.db`), auto-migrates legacy JSON files, and rolls back orphaned blocks on chain reorgs.
+- `order-worker`: Optional custodial Lightning (`LND_REST_URL` + least-privilege `invoice.macaroon`) fulfillment worker that creates `padv3` inscriptions on behalf of users using either a dedicated Esplora hot wallet (`ORDER_HOT_WIF`, no local Knots node needed) or a local Knots RPC wallet, signing with `SIGHASH_UNIFIED` (`ORDER_SIGN_MODE=unified`, or `btc` for standard Bitcoin). Leave `LND_REST_URL` empty to disable custodial orders cleanly.
+
